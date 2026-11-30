@@ -97,7 +97,7 @@ jobs:
           ACC_B_PASS: ${{ secrets.ACC_B_PASS }}
           ACC_B_TOTP: ${{ secrets.ACC_B_TOTP }}
           ACC_B_ADDR: ${{ secrets.ACC_B_ADDR }}
-          MAX_RUNTIME_HOURS: "5.2"
+          MAX_RUNTIME_HOURS: "5.45"
           HEADLESS_MODE: "false"
           USE_PROXY: "true"
           PYTHONUNBUFFERED: "1"
