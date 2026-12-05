@@ -1,0 +1,276 @@
+name: Relay Worker Pipeline
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "0 */6 * * *"
+
+permissions:
+  actions: write
+  contents: read
+
+concurrency:
+  group: relay-worker-pipeline
+  cancel-in-progress: false
+
+jobs:
+  queue-worker:
+    runs-on: ubuntu-latest
+    timeout-minutes: 345
+
+    steps:
+      - name: Pre-Flight Configuration Check
+        shell: bash
+        env:
+          CORE_REPO: ${{ secrets.CORE_REPO || secrets.PRIVATE_REPO_NAME }}
+          CORE_REPO_TOKEN: ${{ secrets.CORE_REPO_TOKEN || secrets.PRIVATE_REPO_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -z "$CORE_REPO" ] || [ -z "$CORE_REPO_TOKEN" ]; then
+            echo "::error::Missing required repository secrets (CORE_REPO / CORE_REPO_TOKEN)."
+            exit 1
+          fi
+
+      - name: Checkout Core Package
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ secrets.CORE_REPO || secrets.PRIVATE_REPO_NAME }}
+          token: ${{ secrets.CORE_REPO_TOKEN || secrets.PRIVATE_REPO_TOKEN }}
+          path: _worker
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install Runtime Packages
+        shell: bash
+        run: |
+          python -m pip install --upgrade pip
+          if [ -f "_worker/requirements_relay.txt" ]; then
+            pip install -q -r _worker/requirements_relay.txt
+          else
+            pip install -q playwright playwright-stealth python-dotenv pyotp requests redis psutil pynacl curl_cffi "httpx[http2]" "$(printf 'cG9seW1hcmtldC1jbGllbnQ+PTAuMjEuMA==' | base64 -d)"
+          fi
+
+      - name: Cache Browser Runtime
+        id: browser-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: pw-chromium-v1-${{ runner.os }}
+
+      - name: Install Browser Runtime
+        if: steps.browser-cache.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          playwright install chromium
+
+      - name: Restore Worker State
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            _worker/relay_worker_state.json
+            _worker/auth_state.json
+          key: relay-worker-state-v1-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            relay-worker-state-v1-
+
+      - name: Write auth_state.json from Secret (Optional)
+        shell: bash
+        working-directory: _worker
+        env:
+          RELAY_AUTH_STATE_JSON: ${{ secrets.RELAY_AUTH_STATE_JSON || secrets.AUTH_STATE_JSON || '' }}
+        run: |
+          if [ -n "$RELAY_AUTH_STATE_JSON" ]; then
+            printf '%s' "$RELAY_AUTH_STATE_JSON" > auth_state.json
+            chmod 600 auth_state.json
+          fi
+
+      - name: Run Relay Queue Worker
+        working-directory: _worker
+        shell: bash
+        env:
+          CORE_REPO: ${{ secrets.CORE_REPO || secrets.PRIVATE_REPO_NAME }}
+          CORE_REPO_TOKEN: ${{ secrets.CORE_REPO_TOKEN || secrets.PRIVATE_REPO_TOKEN }}
+          ENTRY_SCRIPT: ${{ secrets.RELAY_ENTRY_SCRIPT || 'relay_queue_worker.py' }}
+          RELAY_ENV_FILE: ".env.relay_worker"
+          NODE_A_USER: ${{ secrets.NODE_A_USER || secrets.ACC_A_USER || '' }}
+          NODE_A_PASS: ${{ secrets.NODE_A_PASS || secrets.ACC_A_PASS || '' }}
+          NODE_A_TOTP: ${{ secrets.NODE_A_TOTP || secrets.ACC_A_TOTP || '' }}
+          NODE_A_DEPOSIT_ADDR: ${{ secrets.NODE_A_DEPOSIT_ADDR || secrets.ACC_A_ADDR || '' }}
+          NODE_B_PRIVATE_KEY: ${{ secrets.NODE_B_PRIVATE_KEY || '' }}
+          NODE_B_FUNDER: ${{ secrets.NODE_B_FUNDER || '' }}
+          NODE_B_SIG_TYPE: ${{ secrets.NODE_B_SIG_TYPE || '' }}
+          NODE_B_API_KEY: ${{ secrets.NODE_B_API_KEY || '' }}
+          NODE_B_API_SECRET: ${{ secrets.NODE_B_API_SECRET || '' }}
+          NODE_B_API_PASSPHRASE: ${{ secrets.NODE_B_API_PASSPHRASE || '' }}
+          NODE_B_RELAY_KEY: ${{ secrets.NODE_B_RELAY_KEY || '' }}
+          NODE_B_RELAY_SECRET: ${{ secrets.NODE_B_RELAY_SECRET || '' }}
+          NODE_B_RELAY_PASSPHRASE: ${{ secrets.NODE_B_RELAY_PASSPHRASE || '' }}
+          NODE_B_RELAYER_KEY: ${{ secrets.NODE_B_RELAYER_KEY || '' }}
+          NODE_B_RELAYER_ADDR: ${{ secrets.NODE_B_RELAYER_ADDR || '' }}
+          NODE_B_BUILDER_CODE: ${{ secrets.NODE_B_BUILDER_CODE || '' }}
+          NODE_B_DEPOSIT_ADDR: ${{ secrets.NODE_B_DEPOSIT_ADDR || '' }}
+          RELAY_BRIDGE_URL: ${{ secrets.RELAY_BRIDGE_URL || '' }}
+          RELAY_BRIDGE_CHANNEL: ${{ secrets.RELAY_BRIDGE_CHANNEL || 'stream_sync_ch2' }}
+          RELAY_BRIDGE_SECRET: ${{ secrets.RELAY_BRIDGE_SECRET || '' }}
+          RELAY_DRY_RUN: ${{ secrets.RELAY_DRY_RUN || vars.RELAY_DRY_RUN || '' }}
+          RELAY_USE_PROXY: ${{ secrets.RELAY_USE_PROXY || 'true' }}
+          PROXY_SCHEME: ${{ vars.PROXY_SCHEME || '' }}
+          RELAY_PROXY_IP: ${{ secrets.RELAY_PROXY_IP || secrets.PROXY_IP || '' }}
+          RELAY_PROXY_IPS: ${{ secrets.RELAY_PROXY_IPS || secrets.PROXY_IPS || '' }}
+          RELAY_PROXY_PORT: ${{ secrets.RELAY_PROXY_PORT || secrets.PROXY_PORT || '' }}
+          RELAY_PROXY_USERNAME: ${{ secrets.RELAY_PROXY_USERNAME || secrets.PROXY_USERNAME || '' }}
+          RELAY_PROXY_PASSWORD: ${{ secrets.RELAY_PROXY_PASSWORD || secrets.PROXY_PASSWORD || '' }}
+          PROXY_NODE_A_TRAFFIC: ${{ secrets.PROXY_NODE_A_TRAFFIC || '' }}
+          PROXY_NODE_B_TRAFFIC: ${{ secrets.PROXY_NODE_B_TRAFFIC || '' }}
+          RELAY_LOGS_WEBHOOK_URL: ${{ secrets.RELAY_LOGS_WEBHOOK_URL || secrets.LOGS_WEBHOOK_URL || '' }}
+          RELAY_ENABLE_DISCORD_LOGS: ${{ secrets.RELAY_ENABLE_DISCORD_LOGS || vars.RELAY_ENABLE_DISCORD_LOGS || '' }}
+          RELAY_ENABLE_CONSOLE_LOGS: ${{ secrets.RELAY_ENABLE_CONSOLE_LOGS || vars.RELAY_ENABLE_CONSOLE_LOGS || 'false' }}
+          RELAY_MAX_RUNTIME_SECONDS: "19620"
+          RELAY_HEADLESS_MODE: "false"
+          USER_AGENT: ${{ secrets.USER_AGENT || vars.USER_AGENT || '' }}
+          ENV_RELAY_WORKER_SECRET: ${{ secrets.ENV_RELAY_WORKER || '' }}
+          RELAY_ENABLE_FILE_LOGS_IN_CI: "false"
+          PYTHONUNBUFFERED: "1"
+        run: |
+          set -euo pipefail
+          if [ ! -f ".env.relay_worker" ]; then
+            for cand in env.relay_worker .env.worker; do
+              if [ -f "$cand" ]; then
+                cp "$cand" .env.relay_worker
+                break
+              fi
+            done
+          fi
+          if [ ! -f ".env.relay_worker" ]; then
+            NESTED=$(find . -maxdepth 3 \( -name ".env.relay_worker" -o -name "env.relay_worker" -o -name ".env.worker" \) | head -n 1 || true)
+            if [ -n "$NESTED" ] && [ -f "$NESTED" ]; then
+              cp "$NESTED" .env.relay_worker
+            fi
+          fi
+          if [ ! -f ".env.relay_worker" ] && [ -f ".env" ] && grep -qE "RELAY_BRIDGE_URL|NODE_B_PRIVATE_KEY|RELAY_EXEC_MODE" .env; then
+            cp .env .env.relay_worker
+          fi
+          if [ ! -f ".env.relay_worker" ] && [ -n "${ENV_RELAY_WORKER_SECRET}" ]; then
+            printf '%s\n' "$ENV_RELAY_WORKER_SECRET" > .env.relay_worker
+          fi
+          if [ ! -f ".env.relay_worker" ]; then
+            ROOT_FILES=$(ls -a1 | tr '\n' ' ')
+            echo "[ENV ERROR] Missing .env.relay_worker in checked-out private repo. Root files: ${ROOT_FILES}" >&2
+            echo "::error::Missing .env.relay_worker in private repo. Root files: ${ROOT_FILES}"
+            exit 1
+          fi
+          chmod 600 .env.relay_worker
+          # Strict network-route guardrail (verifies proxy config before launching browser)
+          python - <<'PY'
+          import os
+          vals = {}
+          for line in open(".env.relay_worker", encoding="utf-8"):
+              s = line.strip()
+              if not s or s.startswith("#") or "=" not in s:
+                  continue
+              k, v = s.split("=", 1)
+              vals[k.strip()] = v.strip().strip('"').strip("'")
+          use_px = (os.environ.get("RELAY_USE_PROXY") or vals.get("RELAY_USE_PROXY", "")).lower() in ("true", "1", "yes")
+          px_host = (
+              os.environ.get("RELAY_PROXY_IP")
+              or os.environ.get("RELAY_PROXY_IPS")
+              or vals.get("RELAY_PROXY_IP")
+              or vals.get("RELAY_PROXY_IPS")
+              or vals.get("PROXY_IP")
+              or vals.get("PROXY_IPS")
+              or vals.get("NODE_A_PROXY_URL")
+              or vals.get("NODE_B_PROXY_URL")
+          )
+          if use_px and not px_host:
+              raise SystemExit("Network route guard failed: RELAY_PROXY_IP / RELAY_PROXY_IPS / NODE_A_PROXY_URL missing.")
+          PY
+          xvfb-run -a --server-args="-screen 0 1920x1080x24" python -u "$ENTRY_SCRIPT" --env "$RELAY_ENV_FILE"
+
+      - name: Save Worker State
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            _worker/relay_worker_state.json
+            _worker/auth_state.json
+          key: relay-worker-state-v1-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: Prune Older Caches
+        if: always()
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.DISPATCH_TOKEN || secrets.GH_PAT || github.token }}
+        run: |
+          sleep 3
+          python - <<'PY'
+          import json, os, urllib.request
+          repo = "${{ github.repository }}"
+          token = os.environ.get("GH_TOKEN", "")
+          prefix = "relay-worker-state-v1-"
+          headers = {
+              "Accept": "application/vnd.github+json",
+              "Authorization": f"Bearer {token}",
+              "X-GitHub-Api-Version": "2022-11-28",
+          }
+          try:
+              req = urllib.request.Request(
+                  f"https://api.github.com/repos/{repo}/actions/caches?per_page=100",
+                  headers=headers,
+              )
+              with urllib.request.urlopen(req, timeout=15) as r:
+                  all_caches = json.loads(r.read().decode("utf-8")).get("actions_caches", [])
+              matched = [c for c in all_caches if str(c.get("key", "")).startswith(prefix)]
+              matched.sort(key=lambda c: str(c.get("created_at", "")), reverse=True)
+              print(f"Found {len(matched)} cache(s) for prefix {prefix}")
+              deleted = 0
+              for c in matched[1:]:
+                  cid = c.get("id")
+                  if not cid:
+                      continue
+                  dreq = urllib.request.Request(
+                      f"https://api.github.com/repos/{repo}/actions/caches/{cid}",
+                      headers=headers,
+                      method="DELETE",
+                  )
+                  try:
+                      urllib.request.urlopen(dreq, timeout=15).read()
+                      deleted += 1
+                  except Exception as exc:
+                      print(f"Could not delete cache {cid}: {exc}")
+              print(f"Pruned {deleted} older cache(s); kept {min(1, len(matched))} latest.")
+          except Exception as exc:
+              print(f"Cache prune skipped: {exc}")
+          PY
+
+      - name: Cleanup Workspace
+        if: always()
+        shell: bash
+        run: |
+          rm -rf _worker
+
+      - name: Schedule Next Run
+        if: always() && !cancelled()
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.DISPATCH_TOKEN || secrets.GH_PAT || github.token }}
+        run: |
+          set -euo pipefail
+          sleep 3
+          WORKFLOW_FILE=$(python -c "import os; ref=os.environ.get('GITHUB_WORKFLOW_REF',''); p=ref.split('@')[0].split('/'); print(p[-1] if p and p[-1].endswith(('.yml','.yaml')) else 'relay_worker_pipeline.yml')")
+          QUEUED=$(curl -sS -H "Authorization: Bearer ${GH_TOKEN}" \
+            -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/${{ github.repository }}/actions/workflows/${WORKFLOW_FILE}/runs?status=queued&per_page=5" \
+            | python -c "import sys, json; print(json.load(sys.stdin).get('total_count', 0))" 2>/dev/null || echo "0")
+          if [ "${QUEUED}" = "0" ]; then
+            curl -fsS -X POST \
+              -H "Accept: application/vnd.github+json" \
+              -H "Authorization: Bearer ${GH_TOKEN}" \
+              -H "X-GitHub-Api-Version: 2022-11-28" \
+              "https://api.github.com/repos/${{ github.repository }}/actions/workflows/${WORKFLOW_FILE}/dispatches" \
+              -d '{"ref":"${{ github.ref_name }}"}' || true
+          fi
